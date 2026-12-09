@@ -18,6 +18,28 @@ export type CachePage = {
   state: 'active' | 'free'
 }
 
+export type Stage = 'draft' | 'verify' | 'cache'
+
+export type StageLatency = {
+  /** Simulated cost per proposed draft token. */
+  draftMs: number
+  /** Simulated cost per token scored by the verifier, including the bonus token. */
+  verifyMs: number
+  /** Simulated cost per cache slot operation (token write or rollback). */
+  cacheMs: number
+}
+
+export type StageTimings = {
+  /** Simulated time spent generating this round's draft proposal. */
+  draftMs: number
+  /** Simulated time spent verifying the proposal and emitting the bonus token. */
+  verifyMs: number
+  /** Simulated time spent on cache writes and rollback. */
+  cacheMs: number
+}
+
+export const DEFAULT_STAGE_LATENCY: StageLatency = { draftMs: 0.5, verifyMs: 2, cacheMs: 0.25 }
+
 export type RoundRecord = {
   id: number
   proposed: number
@@ -25,6 +47,8 @@ export type RoundRecord = {
   rejected: number
   committed: number
   rolledBack: number
+  stages: StageTimings
+  /** Total simulated round time; always equals the sum of `stages`. */
   elapsedMs: number
   cacheBytes: number
 }
@@ -32,6 +56,7 @@ export type RoundRecord = {
 export type LabState = {
   draftLength: number
   pageSize: number
+  latency: StageLatency
   tokens: TokenEvent[]
   pages: CachePage[]
   records: RoundRecord[]
@@ -44,8 +69,8 @@ const ACCEPTANCE_PATTERN = [true, true, false, true, true, true, true, false, tr
 const DRAFT_WORDS = ['the', 'model', 'cache', 'keeps', 'state', 'aligned', 'while', 'tokens', 'move', 'forward', 'through', 'pages']
 const TARGET_WORDS = ['the', 'model', 'runtime', 'keeps', 'context', 'aligned', 'while', 'buffer', 'move', 'ahead', 'through', 'sequence']
 
-export function createInitialState(draftLength = 4, pageSize = 4): LabState {
-  return { draftLength, pageSize, tokens: [], pages: [], records: [], nextEventId: 1, nextPageId: 1 }
+export function createInitialState(draftLength = 4, pageSize = 4, latency: StageLatency = DEFAULT_STAGE_LATENCY): LabState {
+  return { draftLength, pageSize, latency: { ...latency }, tokens: [], pages: [], records: [], nextEventId: 1, nextPageId: 1 }
 }
 
 function tokenWord(position: number, accepted: boolean): string {
@@ -123,7 +148,6 @@ export function runRound(previous: LabState): LabState {
   let accepted = 0
   let rejected = 0
   let rolledBack = 0
-  const startedAt = performance.now()
 
   let firstMismatch = -1
   for (let offset = 0; offset < state.draftLength; offset += 1) {
@@ -160,6 +184,16 @@ export function runRound(previous: LabState): LabState {
     })
   }
 
+  // Stage timing is a deterministic latency model: each stage's simulated cost
+  // scales with its own workload only, so latency settings never influence
+  // acceptance decisions or the other stages' numbers.
+  const verified = state.draftLength + 1 // every proposal is scored and the verifier emits one bonus token
+  const cacheOps = state.draftLength + 1 + rolledBack // slot writes for draft + bonus tokens, plus evictions
+  const stages: StageTimings = {
+    draftMs: state.latency.draftMs * state.draftLength,
+    verifyMs: state.latency.verifyMs * verified,
+    cacheMs: state.latency.cacheMs * cacheOps,
+  }
   state.records.push({
     id: round,
     proposed: state.draftLength,
@@ -167,7 +201,8 @@ export function runRound(previous: LabState): LabState {
     rejected,
     committed: state.tokens.length - start,
     rolledBack,
-    elapsedMs: Math.max(Number.EPSILON, performance.now() - startedAt),
+    stages,
+    elapsedMs: stages.draftMs + stages.verifyMs + stages.cacheMs,
     cacheBytes: state.pages.filter((page) => page.state === 'active').length * PAGE_BYTES,
   })
   return state
@@ -179,9 +214,18 @@ export function setDraftLength(state: LabState, value: number): LabState {
 
 export function setPageSize(state: LabState, value: number): LabState {
   const pageSize = Math.min(16, Math.max(2, Math.round(value)))
-  const next = createInitialState(state.draftLength, pageSize)
+  const next = createInitialState(state.draftLength, pageSize, state.latency)
   next.nextPageId = state.nextPageId
   return next
+}
+
+export function setStageLatency(state: LabState, stage: Stage, value: number): LabState {
+  const clamped = Math.min(10, Math.max(0, value))
+  const latency: StageLatency = { ...state.latency }
+  if (stage === 'draft') latency.draftMs = clamped
+  else if (stage === 'verify') latency.verifyMs = clamped
+  else latency.cacheMs = clamped
+  return { ...state, latency }
 }
 
 export function invariantReport(state: LabState): string[] {
@@ -198,8 +242,66 @@ export function invariantReport(state: LabState): string[] {
   return errors
 }
 
-export function benchmark(draftLength: number, rounds = 20): RoundRecord[] {
-  let state = createInitialState(draftLength)
+export function benchmark(draftLength: number, rounds = 20, latency: StageLatency = DEFAULT_STAGE_LATENCY): RoundRecord[] {
+  let state = createInitialState(draftLength, 4, latency)
   for (let index = 0; index < rounds; index += 1) state = runRound(state)
   return state.records
+}
+
+export type BenchmarkSummary = {
+  rounds: number
+  committed: number
+  accepted: number
+  rejected: number
+  rolledBack: number
+  /** Total simulated time per stage across all rounds. */
+  stages: StageTimings
+  /** Sum of every round's stage times; cross-checks against per-round `elapsedMs`. */
+  totalMs: number
+  /** Committed tokens per second, derived from the same stage totals. */
+  throughput: number
+  peakCacheBytes: number
+}
+
+export function summarize(records: RoundRecord[]): BenchmarkSummary {
+  const stages: StageTimings = { draftMs: 0, verifyMs: 0, cacheMs: 0 }
+  let committed = 0
+  let accepted = 0
+  let rejected = 0
+  let rolledBack = 0
+  let peakCacheBytes = 0
+  for (const record of records) {
+    stages.draftMs += record.stages.draftMs
+    stages.verifyMs += record.stages.verifyMs
+    stages.cacheMs += record.stages.cacheMs
+    committed += record.committed
+    accepted += record.accepted
+    rejected += record.rejected
+    rolledBack += record.rolledBack
+    peakCacheBytes = Math.max(peakCacheBytes, record.cacheBytes)
+  }
+  const totalMs = stages.draftMs + stages.verifyMs + stages.cacheMs
+  return {
+    rounds: records.length,
+    committed,
+    accepted,
+    rejected,
+    rolledBack,
+    stages,
+    totalMs,
+    throughput: totalMs > 0 ? (committed / totalMs) * 1000 : 0,
+    peakCacheBytes,
+  }
+}
+
+/**
+ * Real wall-clock cost of running the instrumented simulation, measured over a
+ * 200-round baseline by default. Compare `perRoundMs` with simulated stage
+ * times to confirm recording overhead does not swamp stage differences.
+ */
+export function instrumentationOverhead(rounds = 200, draftLength = 4, latency: StageLatency = DEFAULT_STAGE_LATENCY) {
+  const startedAt = performance.now()
+  benchmark(draftLength, rounds, latency)
+  const totalMs = performance.now() - startedAt
+  return { rounds, totalMs, perRoundMs: rounds > 0 ? totalMs / rounds : 0 }
 }
